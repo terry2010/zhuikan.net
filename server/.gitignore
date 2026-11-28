@@ -1,2 +1,3 @@
 reports.jsonl
 *.log
+__pycache__/
