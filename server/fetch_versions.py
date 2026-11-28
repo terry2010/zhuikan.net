@@ -48,6 +48,7 @@ def main() -> int:
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(OUT), suffix=".tmp")
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    os.chmod(tmp, 0o644)  # mkstemp 产物固定 0600——root cron 写出的文件 nginx 用户读不了（/v1/versions 403）
     os.replace(tmp, OUT)
     print(f"{data['updated']} versions.json updated from {reg}")
     return 0
