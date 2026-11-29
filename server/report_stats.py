@@ -83,7 +83,7 @@ def parse_reports(path: str) -> list[dict]:
                     pass
             iid = q.get("iid", [""])[0]
             verified = verify_token(q)
-            # 去重 key：验签通过的 iid 优先（精确到装机），否则回落 /24 截断 IP
+            # 去重 key：验签通过的 iid 优先（精确到装机），否则回落真实 IP
             key = f"iid:{iid}" if (iid and verified) else f"ip:{rec.get('ip', '-')}"
             out.append({"ip": rec.get("ip", "-"), "iid": iid, "verified": verified, "key": key,
                         "pkg": pkg, "version": ver, "companions": comp, "t": rec.get("t", "")})
@@ -133,7 +133,7 @@ def render(day: str, reports: list[dict], new_installs: int) -> str:
     return f"""# {day} 插件活跃日报{span}
 
 - 上报请求数：{len(reports)}（验签通过 {verified_n} · 无/无效签名 {len(reports) - verified_n}）
-- 独立安装（iid 验签去重，无签名回落 /24 IP）：**{len(keys)}**
+- 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
 - 第一天使用（新装）：**{new_installs}** · 回访：{len(keys) - new_installs}
 
 ## 版本分布（独立安装数）
