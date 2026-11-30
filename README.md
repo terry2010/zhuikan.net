@@ -22,7 +22,7 @@ zhuikan.net/
 插件 GET /v1/check?pkg=..&version=..&companions=..
   → nginx 发静态 latest.json（query 落进 /data1/log/nginx/news-update.jsonl，含完整来源 IP）
   → report_stats.py 每日轮转解析 → state.db 首装追踪
-  → reports/YYYY-MM-DD.md push → github.com/terry2010/zhuikan-stats（private）
+  → reports/{日,weekly/周,monthly/月}.md push → github.com/terry2010/zhuikan-stats（private）
 ```
 
 ## 一、DNS（已完成）
@@ -96,8 +96,8 @@ curl 'https://news-update.zhuikan.net/v1/check?pkg=dsh-rss-news-daily&version=1.
 tail -1 /data1/log/nginx/news-update.jsonl          # 应看到带 args 的 jsonl 行，ip 是完整来源 IP
 ```
 
-看报表：github.com/terry2010/zhuikan-stats 的 `reports/` 目录（每日一个 md，
-README 自动索引，git log 即历史）。
+看报表：github.com/terry2010/zhuikan-stats 的 `reports/` 目录（日报 `YYYY-MM-DD.md`、
+周报 `weekly/YYYY-Www.md`、月报 `monthly/YYYY-MM.md`，README 自动索引，git log 即历史）。
 
 ## 隐私口径
 

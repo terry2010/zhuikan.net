@@ -12,7 +12,9 @@ cron（VPS，root）:
      每行按自己的时间戳 t 归入北京自然日（归属不依赖跑批时刻/时区环境）
   3. state.db（报表仓内 .gitignore 的工作状态）：seen(key, first_day) 追踪首装，
      first_day = 该记录所在北京日
-  4. 每个有数据的北京日渲染 reports/YYYY-MM-DD.md（当天报表标"进行中"，盘中重跑即刷新）
+  4. 每个有数据的北京日渲染 reports/YYYY-MM-DD.md（当天标"进行中"）；
+     同步归并 ISO 周报 reports/weekly/YYYY-Www.md 与自然月报 reports/monthly/YYYY-MM.md
+     （跨日去重独立用户；已结束且数据超出留存期的周期冻结定稿）
      + 更新 README 索引 → git add/commit/push
 
 幂等：内容无变化时 git 无 diff 不 commit；同日任意次运行安全。
@@ -21,11 +23,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
 from collections import Counter
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from urllib.parse import parse_qs
 from zoneinfo import ZoneInfo
 
@@ -139,34 +142,52 @@ def new_installs_by_day(db: sqlite3.Connection) -> dict[str, int]:
         "SELECT first_day, COUNT(*) FROM seen GROUP BY first_day") if d}
 
 
+def _uniq(reports: list[dict]) -> list[dict]:
+    """按去重 key 取每装机最后一次上报。"""
+    by_key: dict = {}
+    for r in sorted(reports, key=lambda x: x["t"]):
+        by_key[r["key"]] = r
+    return list(by_key.values())
+
+
+def _table(counter: Counter, c1: str, c2: str) -> str:
+    if not counter:
+        return "_无数据_\n"
+    rows = "\n".join(f"| {k[0]} | {k[1]} | {n} |" for k, n in counter.most_common())
+    return f"| {c1} | {c2} | 人数 |\n|---|---|---|\n{rows}\n"
+
+
+def _cc_table(uniq: list[dict]) -> str:
+    cc = Counter(len(r["companions"]) for r in uniq)
+    if not cc:
+        return "_无数据_\n"
+    rows = "\n".join(f"| {n} 个伴随插件 | {c} |" for n, c in sorted(cc.items()))
+    return f"| 伴随插件个数 | 人数 |\n|---|---|\n{rows}\n"
+
+
+def _dists_section(uniq: list[dict]) -> str:
+    pv = Counter((r["pkg"], r["version"]) for r in uniq)
+    cv = Counter((n, v) for r in uniq for n, v in r["companions"].items())
+    return f"""## 版本分布（独立用户数）
+
+{_table(pv, "pkg", "version")}
+## 伴随插件装配（独立用户数）
+
+{_table(cv, "companion", "version")}
+## 每人装配的伴随插件个数
+
+{_cc_table(uniq)}"""
+
+
 def render(day: str, reports: list[dict], new_installs: int, partial: bool = False) -> str:
     keys = {r["key"] for r in reports}
     verified_n = sum(1 for r in reports if r["verified"])
-    by_key: dict = {}
-    for r in sorted(reports, key=lambda x: x["t"]):
-        by_key[r["key"]] = r  # 同装机多次上报取最后一次的装配状态
-    uniq = list(by_key.values())
-
-    pv = Counter((r["pkg"], r["version"]) for r in uniq)
-    cv = Counter((n, v) for r in uniq for n, v in r["companions"].items())
-    cc = Counter(len(r["companions"]) for r in uniq)
+    uniq = _uniq(reports)
     span = ""
     if reports:
         ts = sorted(r["t"] for r in reports if r["t"])
         if ts:
             span = f"（{ts[0][:19]}Z → {ts[-1][:19]}Z）"
-
-    def table(counter: Counter, c1: str, c2: str) -> str:
-        if not counter:
-            return "_无数据_\n"
-        rows = "\n".join(f"| {k[0]} | {k[1]} | {n} |" for k, n in counter.most_common())
-        return f"| {c1} | {c2} | 人数 |\n|---|---|---|\n{rows}\n"
-
-    def cc_table() -> str:
-        if not cc:
-            return "_无数据_\n"
-        rows = "\n".join(f"| {n} 个伴随插件 | {c} |" for n, c in sorted(cc.items()))
-        return f"| 伴随插件个数 | 人数 |\n|---|---|\n{rows}\n"
 
     return f"""# {day} 插件活跃日报{span}{'（进行中）' if partial else ''}
 
@@ -174,32 +195,78 @@ def render(day: str, reports: list[dict], new_installs: int, partial: bool = Fal
 - 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
 - 第一天使用（新装）：**{new_installs}** · 回访：{len(keys) - new_installs}
 
-## 版本分布（独立安装数）
-
-{table(pv, "pkg", "version")}
-## 伴随插件装配（独立安装数）
-
-{table(cv, "companion", "version")}
-## 每人装配的伴随插件个数
-
-{cc_table()}"""
+{_dists_section(uniq)}"""
 
 
-def update_index(repo: str, day: str) -> None:
-    readme = os.path.join(repo, "README.md")
-    head = "# zhuikan-stats\n\n插件更新检查端点的每日聚合报表（自动生成）。\n\n"
-    lines = [head]
-    if os.path.exists(readme):
-        old = open(readme, encoding="utf-8").read()
-        if old.startswith(head):
-            lines = [head] + [l for l in old[len(head):].splitlines() if l.strip()]
-        else:
-            lines = [old.rstrip(), ""]
-    entry = f"- [{day}](reports/{day}.md)"
-    body = [l for l in lines[1:] if l != entry and l.startswith("- [")]
-    body.insert(0, entry)
-    with open(readme, "w", encoding="utf-8") as f:
-        f.write(head + "\n".join(body) + "\n")
+def period_key(day: str) -> tuple[str, str]:
+    """北京日 → (ISO 周 'YYYY-Www'，自然月 'YYYY-MM')。周一起，与北京习惯一致。"""
+    iso = date.fromisoformat(day).isocalendar()
+    return f"{iso.year}-W{iso.week:02d}", day[:7]
+
+
+def period_span(key: str, kind: str) -> tuple[date, date]:
+    """周期起止（北京自然日，含端点）。kind 'W'=ISO 周一~周日；'M'=自然月。"""
+    if kind == "W":
+        y, w = key.split("-W")
+        start = date.fromisocalendar(int(y), int(w), 1)
+        return start, start + timedelta(days=6)
+    y, m = map(int, key.split("-"))
+    start = date(y, m, 1)
+    return start, date(y + (m == 12), m % 12 + 1, 1) - timedelta(days=1)
+
+
+def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
+                  installs: dict[str, int], today: date) -> str:
+    """周/月报：跨日独立用户去重 + 按日分布。day_map={北京日: 当日记录}。"""
+    start, end = period_span(key, kind)
+    days = sorted(d for d in day_map if start <= date.fromisoformat(d) <= end)
+    recs = [r for d in days for r in day_map[d]]
+    keys = {r["key"] for r in recs}
+    verified_n = sum(1 for r in recs if r["verified"])
+    uniq = _uniq(recs)
+    new_n = sum(n for d, n in installs.items() if start <= date.fromisoformat(d) <= end)
+    partial = start <= today <= end
+    elapsed = (min(end, today) - start).days + 1  # 期内已过天数（有数据天数可小于它=当天零上报或已过期）
+    day_rows = "\n".join(
+        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d]})} | {installs.get(d, 0)} |"
+        for d in days)
+    label = "周报" if kind == "W" else "月报"
+
+    return f"""# {key} 插件活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}
+
+- 有数据天数：{len(days)}/{elapsed}
+- 上报请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
+- 独立用户（iid 验签跨日去重，无签名回落真实 IP）：**{len(keys)}**
+- 新装（期内 first_day）：**{new_n}** · 回访：{len(keys) - new_n}
+
+## 按日分布
+
+| 日期 | 上报数 | 独立用户 | 新装 |
+|---|---|---|---|
+{day_rows}
+
+{_dists_section(uniq)}"""
+
+
+def update_index(repo: str) -> None:
+    """README 索引：扫 reports/ 全量重建（月报/周报/日报三段，新→旧）。"""
+    rdir = os.path.join(repo, "reports")
+
+    def entries(sub: str, pat: str) -> list[str]:
+        d = os.path.join(rdir, sub)
+        names = [n for n in os.listdir(d) if re.fullmatch(pat, n)] if os.path.isdir(d) else []
+        return [f"- [{n[:-3]}](reports/{sub}{n})" for n in sorted(names, reverse=True)]
+
+    head = "# zhuikan-stats\n\n插件更新检查端点的聚合报表（自动生成；日/周/月口径，日期均为北京时间）。\n"
+    body = ""
+    for title, sub, pat in (("月报", "monthly/", r"\d{4}-\d{2}\.md"),
+                            ("周报", "weekly/", r"\d{4}-W\d{2}\.md"),
+                            ("日报", "", r"\d{4}-\d{2}-\d{2}\.md")):
+        e = entries(sub, pat)
+        if e:
+            body += f"\n## {title}\n\n" + "\n".join(e) + "\n"
+    with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
+        f.write(head + body)
 
 
 def publish(repo: str, day: str) -> None:
@@ -242,11 +309,30 @@ def main() -> int:
     finally:
         db.close()
 
+    today_d = date.fromisoformat(today)
     os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
     for d, recs in sorted(by_day.items()):
         with open(os.path.join(repo, "reports", f"{d}.md"), "w", encoding="utf-8") as f:
             f.write(render(d, recs, installs.get(d, 0), partial=(d == today)))
-        update_index(repo, d)
+
+    # 周/月报：按记录北京日归并周期。已结束且起点已超出留存期的周期冻结不重渲——
+    # 否则早期切片被 90 天清理后，重渲会让定稿周期报表越算越小。缺失文件仍渲一次（如实标覆盖天数）。
+    periods: dict[tuple[str, str], dict[str, list[dict]]] = {}
+    for d, recs in by_day.items():
+        wk, mo = period_key(d)
+        periods.setdefault(("W", wk), {})[d] = recs
+        periods.setdefault(("M", mo), {})[d] = recs
+    freeze_before = today_d - timedelta(days=KEEP_DAYS)
+    for (kind, key), day_map in sorted(periods.items()):
+        start, end = period_span(key, kind)
+        sub = "weekly" if kind == "W" else "monthly"
+        out = os.path.join(repo, "reports", sub, f"{key}.md")
+        if os.path.exists(out) and end < today_d and start < freeze_before:
+            continue
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(render_period(kind, key, day_map, installs, today_d))
+    update_index(repo)
     publish(repo, today)
 
     # 清理过期切片（隐私承诺 90 天留存）
