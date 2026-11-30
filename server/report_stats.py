@@ -133,14 +133,16 @@ def update_seen(db: sqlite3.Connection, keys: set[str], day: str) -> None:
         db.execute("INSERT INTO meta VALUES ('first_day_fix', '1')")
     have = {r[0] for r in db.execute("SELECT ip FROM seen")}
     db.executemany("INSERT OR IGNORE INTO seen VALUES (?, ?)", [(k, day) for k in keys - have])
+    # 自愈：key 在 day 出现但 first_day 更晚（历史偏移/迁移过冲）→ 压回证据日
+    db.executemany("UPDATE seen SET first_day = MIN(first_day, ?) WHERE ip = ? AND first_day > ?",
+                   [(day, k, day) for k in keys])
     db.commit()
 
 
-def new_installs_by_day(db: sqlite3.Connection) -> dict[str, int]:
-    """各北京日的新装数——从 state.db 派生，历史报表重渲也拿得到当时的正确口径。"""
-    return {d: n for d, n in db.execute(
-        "SELECT first_day, COUNT(*) FROM seen GROUP BY first_day")
-        if d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)}  # 脏 first_day 不炸渲染
+def first_day_map(db: sqlite3.Connection) -> dict[str, str]:
+    """key(iid:/ip:) → 首见北京日；脏 first_day 行剔除，不炸渲染。"""
+    return {k: d for k, d in db.execute("SELECT ip, first_day FROM seen")
+            if d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)}
 
 
 def _uniq(reports: list[dict]) -> list[dict]:
@@ -185,10 +187,13 @@ def _dists_section(uniq: list[dict]) -> str:
 {_cc_table(uniq)}"""
 
 
-def render(day: str, reports: list[dict], new_installs: int, partial: bool = False) -> str:
+def render(day: str, reports: list[dict], fd: dict[str, str], total_seen: int,
+           partial: bool = False) -> str:
     keys = {r["key"] for r in reports}
     verified_n = sum(1 for r in reports if r["verified"])
     uniq = _uniq(reports)
+    new_ev = sum(1 for k in keys if fd.get(k) == day)      # 证据口径：当日数据内首见
+    db_day = sum(1 for d in fd.values() if d == day)       # db 口径：含切片已覆盖批次
     span = ""
     if reports:
         ts = sorted(r["t"] for r in reports if r["t"])
@@ -199,7 +204,8 @@ def render(day: str, reports: list[dict], new_installs: int, partial: bool = Fal
 
 - 上报请求数：{len(reports)}（验签通过 {verified_n} · 无/无效签名 {len(reports) - verified_n}）
 - 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
-- 第一天使用（新装）：**{new_installs}** · 回访：{len(keys) - new_installs}
+- 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
+- state.db 登记：当日新装 {db_day} · 累计装机 {total_seen}（含切片已覆盖批次）
 
 {_dists_section(uniq)}"""
 
@@ -222,19 +228,22 @@ def period_span(key: str, kind: str) -> tuple[date, date]:
 
 
 def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
-                  installs: dict[str, int], today: date) -> str:
+                  fd: dict[str, str], total_seen: int, today: date) -> str:
     """周/月报：跨日独立用户去重 + 按日分布。day_map={北京日: 当日记录}。"""
     start, end = period_span(key, kind)
-    days = sorted(d for d in day_map if start <= date.fromisoformat(d) <= end)
+    ss, se = start.isoformat(), end.isoformat()
+    days = sorted(d for d in day_map if ss <= d <= se)
     recs = [r for d in days for r in day_map[d]]
     keys = {r["key"] for r in recs}
     verified_n = sum(1 for r in recs if r["verified"])
     uniq = _uniq(recs)
-    new_n = sum(n for d, n in installs.items() if start <= date.fromisoformat(d) <= end)
+    new_ev = sum(1 for k in keys if ss <= fd.get(k, "") <= se)   # 证据口径
+    db_n = sum(1 for d in fd.values() if ss <= d <= se)          # db 口径（含已覆盖批次）
     partial = start <= today <= end
     elapsed = (min(end, today) - start).days + 1  # 期内已过天数（有数据天数可小于它=当天零上报或已过期）
     day_rows = "\n".join(
-        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d]})} | {installs.get(d, 0)} |"
+        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d]})} | "
+        f"{sum(1 for k in {r['key'] for r in day_map[d]} if fd.get(k) == d)} |"
         for d in days)
     label = "周报" if kind == "W" else "月报"
 
@@ -243,7 +252,8 @@ def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 - 有数据天数：{len(days)}/{elapsed}
 - 上报请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
 - 独立用户（iid 验签跨日去重，无签名回落真实 IP）：**{len(keys)}**
-- 新装（期内 first_day）：**{new_n}** · 回访：{len(keys) - new_n}
+- 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
+- state.db 登记：期内新装 {db_n} · 累计装机 {total_seen}（含切片已覆盖批次）
 
 ## 按日分布
 
@@ -311,7 +321,7 @@ def main() -> int:
     try:
         for d, recs in sorted(by_day.items()):
             update_seen(db, {r["key"] for r in recs}, d)
-        installs = new_installs_by_day(db)
+        fd_map, total_seen = first_day_map(db), len(first_day_map(db))
     finally:
         db.close()
 
@@ -319,7 +329,7 @@ def main() -> int:
     os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
     for d, recs in sorted(by_day.items()):
         with open(os.path.join(repo, "reports", f"{d}.md"), "w", encoding="utf-8") as f:
-            f.write(render(d, recs, installs.get(d, 0), partial=(d == today)))
+            f.write(render(d, recs, fd_map, total_seen, partial=(d == today)))
 
     # 周/月报：按记录北京日归并周期。已结束且起点已超出留存期的周期冻结不重渲——
     # 否则早期切片被 90 天清理后，重渲会让定稿周期报表越算越小。缺失文件仍渲一次（如实标覆盖天数）。
@@ -337,11 +347,11 @@ def main() -> int:
             continue
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "w", encoding="utf-8") as f:
-            f.write(render_period(kind, key, day_map, installs, today_d))
+            f.write(render_period(kind, key, day_map, fd_map, total_seen, today_d))
     update_index(repo)
     publish(repo, today)
 
-    # 清理过期切片（隐私承诺 90 天留存）
+    # 清理过期切片（隐私承诺 180 天留存）
     cutoff = datetime.now().timestamp() - KEEP_DAYS * 86400
     for name in os.listdir(LOG_DIR):
         p = os.path.join(LOG_DIR, name)
