@@ -45,7 +45,7 @@ if (matchMedia('(prefers-color-scheme: light)').matches) document.documentElemen
     </table>
     <ul>
       <li><strong>不包含</strong>：机器标识、操作系统、用户名、订阅内容、阅读记录等任何其他信息。<code>iid</code> 是随机生成的匿名 ID，重装插件即重置。</li>
-      <li>服务端日志可见：请求时间戳与完整来源 IP（nginx access_log 原样落盘，切片留存不超过 90 天）。这等同于一次"活跃装机量"计数。</li>
+      <li>服务端日志可见：请求时间戳与完整来源 IP（nginx access_log 原样落盘，日志切片留存不超过 180 天；聚合统计库永久保留 iid/来源 IP 与首见日期）。这等同于一次"活跃装机量"计数。</li>
       <li>响应仅用于版本比较与展示升级提示，不执行响应中的任何内容。</li>
     </ul>
 

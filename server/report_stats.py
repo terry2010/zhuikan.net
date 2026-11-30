@@ -40,7 +40,7 @@ LOG_DIR = "/data1/log/nginx"
 LOG_FILE = os.path.join(LOG_DIR, "news-update.jsonl")
 NGINX_CONTAINER = "nginx"
 STATS_REPO = "/data1/service/zhuikan-stats"  # 私有仓 checkout（deploy key 可写）
-KEEP_DAYS = 90  # 轮转出的 .jsonl 保留天数（对齐隐私承诺"留存不超过 90 天"）
+KEEP_DAYS = 180  # 轮转出的 .jsonl 保留天数（对齐隐私承诺"留存不超过 180 天"）
 # 上报签名 key——与 dsh-rss-news-daily/src/update-check.ts 的 REPORT_KEY 一致。
 # 公开源码内：防随手伪造/扫描噪音，不防逆向。
 REPORT_KEY = "9f4c2d7a1e5b83f60c4a9d2e7b153f8c6a0d4e9b2f7a5c3d8e1b6f0a4c9d2e7b"
@@ -139,7 +139,8 @@ def update_seen(db: sqlite3.Connection, keys: set[str], day: str) -> None:
 def new_installs_by_day(db: sqlite3.Connection) -> dict[str, int]:
     """各北京日的新装数——从 state.db 派生，历史报表重渲也拿得到当时的正确口径。"""
     return {d: n for d, n in db.execute(
-        "SELECT first_day, COUNT(*) FROM seen GROUP BY first_day") if d}
+        "SELECT first_day, COUNT(*) FROM seen GROUP BY first_day")
+        if d and re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)}  # 脏 first_day 不炸渲染
 
 
 def _uniq(reports: list[dict]) -> list[dict]:
@@ -150,10 +151,15 @@ def _uniq(reports: list[dict]) -> list[dict]:
     return list(by_key.values())
 
 
+def _cell(v) -> str:
+    """markdown 单元格消毒——pkg/version/companions 来自外部 query，可伪造 | 和换行炸表。"""
+    return str(v).replace("|", "\\|").replace("\r", " ").replace("\n", " ")
+
+
 def _table(counter: Counter, c1: str, c2: str) -> str:
     if not counter:
         return "_无数据_\n"
-    rows = "\n".join(f"| {k[0]} | {k[1]} | {n} |" for k, n in counter.most_common())
+    rows = "\n".join(f"| {_cell(k[0])} | {_cell(k[1])} | {n} |" for k, n in counter.most_common())
     return f"| {c1} | {c2} | 人数 |\n|---|---|---|\n{rows}\n"
 
 
@@ -273,7 +279,7 @@ def publish(repo: str, day: str) -> None:
     gi = os.path.join(repo, ".gitignore")
     if not os.path.exists(gi):
         with open(gi, "w", encoding="utf-8") as f:
-            f.write("state.db\n*.tmp\n")
+            f.write("state.db*\n*.tmp\n")  # * 覆盖 sqlite 崩溃残留的 -journal/-wal/-shm
     run("git", "-C", repo, "add", "-A")
     if not run("git", "-C", repo, "status", "--porcelain"):
         print(f"{day}: no changes, skip push")

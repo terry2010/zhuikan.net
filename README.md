@@ -102,5 +102,5 @@ tail -1 /data1/log/nginx/news-update.jsonl          # 应看到带 args 的 json
 ## 隐私口径
 
 - 落盘 IP 为完整来源 IP（`$remote_addr`，未截断），只存在于 VPS `/data1/log/nginx/` 切片与 state.db
-- 轮转出的 `news-update.jsonl.*` 切片保留 90 天自动删（report_stats.py 内清理）
-- state.db 只存 iid/来源 IP + 首见日期，在私有仓目录且被 .gitignore 排除
+- 轮转出的 `news-update.jsonl.*` 切片保留 180 天自动删（report_stats.py 内清理）
+- state.db 存 iid/来源 IP + 首见日期（永久留存，统计口径需要），在私有仓目录且被 .gitignore 排除
