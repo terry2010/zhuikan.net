@@ -20,7 +20,7 @@ zhuikan.net/
 
 ```
 插件 GET /v1/check?pkg=..&version=..&companions=..
-  → nginx 发静态 latest.json（query 落进 /data1/log/nginx/news-update.jsonl，IP 截 /24）
+  → nginx 发静态 latest.json（query 落进 /data1/log/nginx/news-update.jsonl，含完整来源 IP）
   → report_stats.py 每日轮转解析 → state.db 首装追踪
   → reports/YYYY-MM-DD.md push → github.com/terry2010/zhuikan-stats（private）
 ```
@@ -67,6 +67,10 @@ docker exec nginx nginx -t && docker exec nginx nginx -s reload
 0 0 * * * /usr/bin/python3 /data1/htdocs/zhuikan.net/server/report_stats.py >> /tmp/zhuikan-stats.log 2>&1
 ```
 
+report_stats.py 同日任意次运行安全：切片按轮转时刻命名不覆盖，报表按每条记录的
+北京日期归桶——盘中手动跑（或加 cron 时间点）会连 live 日志一起统计，刷新当天
+"（进行中）"报表；00:00 的例行跑同时定稿昨日报表。
+
 ## 五、发新版本公告
 
 **改仓库里的 `server/latest.json` 然后 push**（不要在 VPS 上直接改——
@@ -89,7 +93,7 @@ curl https://news-update.zhuikan.net/healthz        # {"ok":true}
 curl https://news-update.zhuikan.net/v1/versions    # 4 个包版本（需先跑过一次 fetch_versions.py）
 curl https://news-update.zhuikan.net/v1/check       # latest.json 内容
 curl 'https://news-update.zhuikan.net/v1/check?pkg=dsh-rss-news-daily&version=1.2.0&companions=%7B%7D'
-tail -1 /data1/log/nginx/news-update.jsonl          # 应看到带 args 的 jsonl 行，ip 是 x.x.x.0
+tail -1 /data1/log/nginx/news-update.jsonl          # 应看到带 args 的 jsonl 行，ip 是完整来源 IP
 ```
 
 看报表：github.com/terry2010/zhuikan-stats 的 `reports/` 目录（每日一个 md，
@@ -97,6 +101,6 @@ README 自动索引，git log 即历史）。
 
 ## 隐私口径
 
-- 落盘 IP 已由 nginx map 截断至 /24（`x.x.x.0`），原始 IP 不出现在任何持久化文件
+- 落盘 IP 为完整来源 IP（`$remote_addr`，未截断），只存在于 VPS `/data1/log/nginx/` 切片与 state.db
 - 轮转出的 `news-update.jsonl.*` 切片保留 90 天自动删（report_stats.py 内清理）
-- state.db 只存截断 IP + 首见日期，在私有仓目录且被 .gitignore 排除
+- state.db 只存 iid/来源 IP + 首见日期，在私有仓目录且被 .gitignore 排除

@@ -5,13 +5,17 @@ cron（VPS，root）:
   0 0 * * * /usr/bin/python3 /data1/htdocs/zhuikan.net/server/report_stats.py >> /tmp/zhuikan-stats.log 2>&1
 
 流程:
-  1. mv /data1/log/nginx/news-update.jsonl → news-update.<日期>.jsonl
+  1. mv /data1/log/nginx/news-update.jsonl → news-update.jsonl.<UTC 轮转时刻>
      + `docker exec nginx nginx -s reopen`（nginx 重开 fd，不写稀疏洞）
-  2. 解析 /v1/check 行：args 里的 pkg/version/companions 即上报数据
-  3. state.db（报表仓内 .gitignore 的工作状态）：seen(ip, first_day) 追踪首装
-  4. 渲染 reports/YYYY-MM-DD.md + 更新 README 索引 → git add/commit/push
+     切片按轮转时刻命名——同日多次运行不撞名、不覆盖
+  2. 解析 live + 全部切片的 /v1/check 行：args 里的 pkg/version/companions 即上报数据；
+     每行按自己的时间戳 t 归入北京自然日（归属不依赖跑批时刻/时区环境）
+  3. state.db（报表仓内 .gitignore 的工作状态）：seen(key, first_day) 追踪首装，
+     first_day = 该记录所在北京日
+  4. 每个有数据的北京日渲染 reports/YYYY-MM-DD.md（当天报表标"进行中"，盘中重跑即刷新）
+     + 更新 README 索引 → git add/commit/push
 
-幂等：同日重跑覆盖同一报表文件；无新日志行时跳过 commit。
+幂等：内容无变化时 git 无 diff 不 commit；同日任意次运行安全。
 """
 import hashlib
 import hmac
@@ -21,8 +25,13 @@ import sqlite3
 import subprocess
 import sys
 from collections import Counter
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from urllib.parse import parse_qs
+from zoneinfo import ZoneInfo
+
+# 报表口径固定北京时间：cron 按本机 CST 00:00 触发（=UTC 16:00），切片窗口正好是一个
+# 北京自然日；day 必须同样按 CST 算——cron 进程 TZ 可能是 UTC（曾导致命名晚一天）。
+CST = ZoneInfo("Asia/Shanghai")
 
 LOG_DIR = "/data1/log/nginx"
 LOG_FILE = os.path.join(LOG_DIR, "news-update.jsonl")
@@ -49,11 +58,15 @@ def run(*args: str) -> str:
     return subprocess.run(args, capture_output=True, text=True, check=True).stdout.strip()
 
 
-def rotate(day: str) -> str | None:
-    """mv 当前 jsonl 为 .<day>，通知 nginx 重开日志。返回切片路径（空则 None）。"""
+def rotate() -> str | None:
+    """mv 当前 jsonl 为 .<UTC 轮转时刻> 切片，通知 nginx 重开日志。返回切片路径（空则 None）。
+    按时刻命名——同日多次运行不撞名不覆盖；内容归属由记录自身时间戳决定，切片名只是标识。"""
     if not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) == 0:
         return None
-    sliced = f"{LOG_FILE}.{day}"
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H%M%SZ")
+    sliced, n = f"{LOG_FILE}.{ts}", 2
+    while os.path.exists(sliced):
+        sliced, n = f"{LOG_FILE}.{ts}.{n}", n + 1
     os.replace(LOG_FILE, sliced)
     run("docker", "exec", NGINX_CONTAINER, "nginx", "-s", "reopen")
     return sliced
@@ -90,18 +103,43 @@ def parse_reports(path: str) -> list[dict]:
     return out
 
 
-def update_seen(db: sqlite3.Connection, keys: set[str], day: str) -> int:
-    """登记当日独立安装 key（iid: 或 ip: 前缀）；返回其中首次出现的数量。"""
+def cst_day(t: str) -> str | None:
+    """日志时间戳 → 北京自然日（YYYY-MM-DD）；解析失败返回 None。"""
+    try:
+        return datetime.fromisoformat(t.replace("Z", "+00:00")).astimezone(CST).date().isoformat()
+    except ValueError:
+        return None
+
+
+def log_sources() -> list[str]:
+    """live + 全部轮转切片（每行只存在于其中一个文件，不会重复计数）。"""
+    out = [LOG_FILE] if os.path.exists(LOG_FILE) else []
+    out += sorted(os.path.join(LOG_DIR, n) for n in os.listdir(LOG_DIR)
+                  if n.startswith("news-update.jsonl."))
+    return out
+
+
+def update_seen(db: sqlite3.Connection, keys: set[str], day: str) -> None:
+    """登记某日独立安装 key（iid: 或 ip: 前缀），first_day = 该记录所在北京日。"""
     db.execute("CREATE TABLE IF NOT EXISTS seen (ip TEXT PRIMARY KEY, first_day TEXT)")
     db.execute("UPDATE seen SET ip = 'ip:' || ip WHERE ip NOT LIKE '%:%'")  # 存量裸 IP 一次性迁移
+    db.execute("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)")
+    if not db.execute("SELECT 1 FROM meta WHERE k = 'first_day_fix'").fetchone():
+        # 历史命名 bug（UTC 口径 today-1，比内容的北京日晚一天）污染的 first_day 一次性 +1 修正
+        db.execute("UPDATE seen SET first_day = date(first_day, '+1 day')")
+        db.execute("INSERT INTO meta VALUES ('first_day_fix', '1')")
     have = {r[0] for r in db.execute("SELECT ip FROM seen")}
-    new = keys - have
-    db.executemany("INSERT OR IGNORE INTO seen VALUES (?, ?)", [(k, day) for k in new])
+    db.executemany("INSERT OR IGNORE INTO seen VALUES (?, ?)", [(k, day) for k in keys - have])
     db.commit()
-    return len(new)
 
 
-def render(day: str, reports: list[dict], new_installs: int) -> str:
+def new_installs_by_day(db: sqlite3.Connection) -> dict[str, int]:
+    """各北京日的新装数——从 state.db 派生，历史报表重渲也拿得到当时的正确口径。"""
+    return {d: n for d, n in db.execute(
+        "SELECT first_day, COUNT(*) FROM seen GROUP BY first_day") if d}
+
+
+def render(day: str, reports: list[dict], new_installs: int, partial: bool = False) -> str:
     keys = {r["key"] for r in reports}
     verified_n = sum(1 for r in reports if r["verified"])
     by_key: dict = {}
@@ -130,7 +168,7 @@ def render(day: str, reports: list[dict], new_installs: int) -> str:
         rows = "\n".join(f"| {n} 个伴随插件 | {c} |" for n, c in sorted(cc.items()))
         return f"| 伴随插件个数 | 人数 |\n|---|---|\n{rows}\n"
 
-    return f"""# {day} 插件活跃日报{span}
+    return f"""# {day} 插件活跃日报{span}{'（进行中）' if partial else ''}
 
 - 上报请求数：{len(reports)}（验签通过 {verified_n} · 无/无效签名 {len(reports) - verified_n}）
 - 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
@@ -180,28 +218,36 @@ def publish(repo: str, day: str) -> None:
 
 
 def main() -> int:
-    day = (date.today() - timedelta(days=1)).isoformat()  # 报表/切片按昨日命名（04:30 跑时内容主要是昨天）
+    today = datetime.now(CST).date().isoformat()
     repo = os.environ.get("STATS_REPO", STATS_REPO)
     if not os.path.isdir(os.path.join(repo, ".git")):
         print(f"stats repo missing: {repo}（先 clone 私有仓并配 deploy key）", file=sys.stderr)
         return 1
 
-    sliced = rotate(day)
-    if not sliced:
-        print(f"{day}: empty log, skip")
+    rotate()  # live → .<轮转时刻> 切片 + nginx reopen；live 不存在/为空则跳过
+    by_day: dict[str, list[dict]] = {}
+    for src in log_sources():
+        mday = datetime.fromtimestamp(os.path.getmtime(src), CST).date().isoformat()  # t 解析失败的兜底归属日
+        for r in parse_reports(src):
+            by_day.setdefault(cst_day(r["t"]) or mday, []).append(r)
+    if not by_day:
+        print(f"{today}: no report data, skip")
         return 0
-    reports = parse_reports(sliced)
+
     db = sqlite3.connect(os.path.join(repo, "state.db"))
     try:
-        new_installs = update_seen(db, {r["key"] for r in reports}, day)
+        for d, recs in sorted(by_day.items()):
+            update_seen(db, {r["key"] for r in recs}, d)
+        installs = new_installs_by_day(db)
     finally:
         db.close()
 
     os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
-    with open(os.path.join(repo, "reports", f"{day}.md"), "w", encoding="utf-8") as f:
-        f.write(render(day, reports, new_installs))
-    update_index(repo, day)
-    publish(repo, day)
+    for d, recs in sorted(by_day.items()):
+        with open(os.path.join(repo, "reports", f"{d}.md"), "w", encoding="utf-8") as f:
+            f.write(render(d, recs, installs.get(d, 0), partial=(d == today)))
+        update_index(repo, d)
+    publish(repo, today)
 
     # 清理过期切片（隐私承诺 90 天留存）
     cutoff = datetime.now().timestamp() - KEEP_DAYS * 86400
