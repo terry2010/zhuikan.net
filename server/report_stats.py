@@ -187,8 +187,15 @@ def _dists_section(uniq: list[dict]) -> str:
 {_cc_table(uniq)}"""
 
 
+def _period_counts(recs: list[dict], fd: dict[str, str], ss: str, se: str) -> tuple[int, int, int]:
+    """(新装, 老用户, 总活跃)：区间内去重 key，first_day 落在 [ss,se] 计新装。"""
+    keys = {r["key"] for r in recs}
+    new = sum(1 for k in keys if ss <= fd.get(k, "") <= se)
+    return new, len(keys) - new, len(keys)
+
+
 def render(day: str, reports: list[dict], fd: dict[str, str],
-           partial: bool = False) -> str:
+           partial: bool = False, summary: list[tuple] | None = None) -> str:
     keys = {r["key"] for r in reports}
     verified_n = sum(1 for r in reports if r["verified"])
     uniq = _uniq(reports)
@@ -201,13 +208,24 @@ def render(day: str, reports: list[dict], fd: dict[str, str],
         if ts:
             span = f"（{ts[0][:19]}Z → {ts[-1][:19]}Z）"
 
+    summary_md = ""
+    if summary:
+        rows = "\n".join(f"| {label} | {n} | {o} | {t} |" for label, n, o, t in summary)
+        summary_md = f"""
+## 汇总
+
+| 周期 | 新装 | 老用户 | 总活跃 |
+|---|---|---|---|
+{rows}
+"""
+
     return f"""# {day} 插件活跃日报{span}{'（进行中）' if partial else ''}
 
 - 上报请求数：{len(reports)}（验签通过 {verified_n} · 无/无效签名 {len(reports) - verified_n}）
 - 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
 - 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
 - state.db 登记：当日新装 {db_day} · 截至当日累计装机 {cum}（含切片已覆盖批次）
-
+{summary_md}
 {_dists_section(uniq)}"""
 
 
@@ -327,19 +345,29 @@ def main() -> int:
     finally:
         db.close()
 
-    today_d = date.fromisoformat(today)
-    os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
-    for d, recs in sorted(by_day.items()):
-        with open(os.path.join(repo, "reports", f"{d}.md"), "w", encoding="utf-8") as f:
-            f.write(render(d, recs, fd_map, partial=(d == today)))
-
-    # 周/月报：按记录北京日归并周期。已结束且起点已超出留存期的周期冻结不重渲——
-    # 否则早期切片被 90 天清理后，重渲会让定稿周期报表越算越小。缺失文件仍渲一次（如实标覆盖天数）。
+    # 周/月归并前置——日报的"当日/本周/本月"汇总表要用周期数据
     periods: dict[tuple[str, str], dict[str, list[dict]]] = {}
     for d, recs in by_day.items():
         wk, mo = period_key(d)
         periods.setdefault(("W", wk), {})[d] = recs
         periods.setdefault(("M", mo), {})[d] = recs
+
+    today_d = date.fromisoformat(today)
+    os.makedirs(os.path.join(repo, "reports"), exist_ok=True)
+    for d, recs in sorted(by_day.items()):
+        wk, mo = period_key(d)
+        ws, we = (x.isoformat() for x in period_span(wk, "W"))
+        ms, me = (x.isoformat() for x in period_span(mo, "M"))
+        wrecs = [r for rr in periods[("W", wk)].values() for r in rr]
+        mrecs = [r for rr in periods[("M", mo)].values() for r in rr]
+        summary = [(f"当日 {d}",) + _period_counts(recs, fd_map, d, d),
+                   (f"本周 {wk}",) + _period_counts(wrecs, fd_map, ws, we),
+                   (f"本月 {mo}",) + _period_counts(mrecs, fd_map, ms, me)]
+        with open(os.path.join(repo, "reports", f"{d}.md"), "w", encoding="utf-8") as f:
+            f.write(render(d, recs, fd_map, partial=(d == today), summary=summary))
+
+    # 周/月报：已结束且起点已超出留存期的周期冻结不重渲——
+    # 否则早期切片被 90 天清理后，重渲会让定稿周期报表越算越小。缺失文件仍渲一次（如实标覆盖天数）。
     freeze_before = today_d - timedelta(days=KEEP_DAYS)
     for (kind, key), day_map in sorted(periods.items()):
         start, end = period_span(key, kind)
