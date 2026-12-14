@@ -45,6 +45,10 @@ KEEP_DAYS = 180  # 轮转出的 .jsonl 保留天数（对齐隐私承诺"留存�
 # 公开源码内：防随手伪造/扫描噪音，不防逆向。
 REPORT_KEY = "9f4c2d7a1e5b83f60c4a9d2e7b153f8c6a0d4e9b2f7a5c3d8e1b6f0a4c9d2e7b"
 
+# RetroVid 桌面端更新检查统计——数据源不是 nginx 日志而是 zhuikan-api 的
+# SQLite（同机 WAL，并发读安全）。验签口径 rv1——key 与 RetroVid 客户端二进制内一致
+RETROVID_DB = os.environ.get("STATS_RETROVID_DB", "/data1/service/zhuikan-api/zhuikan.db")
+
 
 def verify_token(q: dict) -> bool:
     """复算 t=v1.<hmac16>：hmac(v1|iid|d|pkg|version|companions)。"""
@@ -284,6 +288,190 @@ def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 {_dists_section(uniq)}"""
 
 
+# ——— RetroVid 桌面端报表（v1.0.1 接入——同一 cron 便车，零新增计划任务）———
+# 与插件段的差异：数据源是 zhuikan-api SQLite 而非 nginx jsonl；维度是
+# os/arch/lang 而非 companions；首装直接由全量表精确算（db 管道无切片覆盖问题）
+
+
+def load_retrovid(db_path: str) -> list[dict]:
+    """读 retrovid_checks 全量——桌面端日增量级小，全量直读。
+    北京日按 ts 重算（表内 day 列是 UTC 口径——报表全线统一北京时间）。"""
+    if not os.path.exists(db_path):
+        return []
+    try:
+        con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    except sqlite3.Error:
+        return []
+    try:
+        rows = con.execute(
+            "SELECT ts,iid,version,os,arch,lang,ip,sig_ok FROM retrovid_checks").fetchall()
+    except sqlite3.Error:
+        return []  # 表还不存在（api 未部署新版）——安静跳过不炸插件报表
+    finally:
+        con.close()
+    out = []
+    for ts, iid, version, os_, arch, lang, ip, sig_ok in rows:
+        try:
+            day = datetime.fromtimestamp(ts, timezone.utc).astimezone(CST).date().isoformat()
+        except (OSError, OverflowError, ValueError):
+            continue
+        verified = bool(sig_ok) and bool(iid)
+        key = f"iid:{iid}" if verified else f"ip:{ip}"
+        out.append({"key": key, "version": version or "?", "os": os_ or "?",
+                    "arch": arch or "?", "lang": lang or "?", "verified": verified,
+                    "day": day, "ts": ts})
+    return out
+
+
+def rv_first_days(recs: list[dict]) -> dict[str, str]:
+    """key → 首见北京日——全量表精确算，无 state.db 依赖。"""
+    fd: dict[str, str] = {}
+    for r in sorted(recs, key=lambda x: x["ts"]):
+        fd.setdefault(r["key"], r["day"])
+    return fd
+
+
+def _rv_dists(uniq: list[dict]) -> str:
+    pv = Counter(r["version"] for r in uniq)
+    po = Counter(r["os"] for r in uniq)
+    pa = Counter(r["arch"] for r in uniq)
+    pl = Counter(r["lang"] for r in uniq)
+
+    def t1(counter: Counter, c1: str) -> str:
+        if not counter:
+            return "_无数据_\n"
+        rows = "\n".join(f"| {_cell(k)} | {n} |" for k, n in counter.most_common())
+        return f"| {c1} | 人数 |\n|---|---|\n{rows}\n"
+
+    return f"""## 版本分布（独立用户数）
+
+{t1(pv, "version")}
+## 平台分布（独立用户数）
+
+{t1(po, "os")}
+## 架构分布（独立用户数）
+
+{t1(pa, "arch")}
+## 语言分布（独立用户数）
+
+{t1(pl, "lang")}"""
+
+
+def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
+              partial: bool, summary: list[tuple] | None) -> str:
+    keys = {r["key"] for r in recs}
+    verified_n = sum(1 for r in recs if r["verified"])
+    uniq = _uniq_rv(recs)
+    new_ev = sum(1 for k in keys if fd.get(k) == day)
+    summary_md = ""
+    if summary:
+        rows = "\n".join(f"| {label} | {n} | {o} | {t} |" for label, n, o, t in summary)
+        summary_md = f"""
+## 汇总
+
+| 周期 | 新装 | 老用户 | 总活跃 |
+|---|---|---|---|
+{rows}
+"""
+    return f"""# {day} RetroVid 活跃日报{'（进行中）' if partial else ''}
+
+- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
+- 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
+- 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
+- 截至当日累计装机：**{cum}**
+{summary_md}
+{_rv_dists(uniq)}"""
+
+
+def _uniq_rv(recs: list[dict]) -> list[dict]:
+    by_key: dict = {}
+    for r in sorted(recs, key=lambda x: x["ts"]):
+        by_key[r["key"]] = r
+    return list(by_key.values())
+
+
+def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
+                     fd: dict[str, str], today: date) -> str:
+    start, end = period_span(key, kind)
+    ss, se = start.isoformat(), end.isoformat()
+    days = sorted(d for d in day_map if ss <= d <= se)
+    recs = [r for d in days for r in day_map[d]]
+    keys = {r["key"] for r in recs}
+    verified_n = sum(1 for r in recs if r["verified"])
+    uniq = _uniq_rv(recs)
+    new_ev = sum(1 for k in keys if ss <= fd.get(k, "") <= se)
+    cum = sum(1 for d in fd.values() if d <= se)
+    partial = start <= today <= end
+    elapsed = (min(end, today) - start).days + 1
+    day_rows = "\n".join(
+        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d]})} | "
+        f"{sum(1 for k in {r['key'] for r in day_map[d]} if fd.get(k) == d)} |"
+        for d in days)
+    label = "周报" if kind == "W" else "月报"
+    return f"""# {key} RetroVid 活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}
+
+- 有数据天数：{len(days)}/{elapsed}
+- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
+- 独立用户（iid 验签跨日去重，无签名回落真实 IP）：**{len(keys)}**
+- 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
+- 截至期末累计装机：**{cum}**
+
+## 按日分布
+
+| 日期 | 检查数 | 独立用户 | 新装 |
+|---|---|---|---|
+{day_rows}
+
+{_rv_dists(uniq)}"""
+
+
+def write_retrovid_reports(repo: str, today: str) -> int:
+    """RetroVid 日/周/月报全链——数据源缺失/无数据均安静跳过（返回渲染文件数）。"""
+    recs = load_retrovid(RETROVID_DB)
+    if not recs:
+        return 0
+    fd = rv_first_days(recs)
+    by_day: dict[str, list[dict]] = {}
+    for r in recs:
+        by_day.setdefault(r["day"], []).append(r)
+    today_d = date.fromisoformat(today)
+    rdir = os.path.join(repo, "reports", "retrovid")
+    written = 0
+    # 日报：只重渲近 32 天内的——更老的已冻结（数据不变渲染也不变）
+    periods: dict[tuple[str, str], dict[str, list[dict]]] = {}
+    for d, drecs in by_day.items():
+        wk, mo = period_key(d)
+        periods.setdefault(("W", wk), {})[d] = drecs
+        periods.setdefault(("M", mo), {})[d] = drecs
+        if (today_d - date.fromisoformat(d)).days > 32 and d != today:
+            continue
+        wrecs = [r for rr in periods[("W", wk)].values() for r in rr]
+        mrecs = [r for rr in periods[("M", mo)].values() for r in rr]
+        ws, we = (x.isoformat() for x in period_span(wk, "W"))
+        ms, me = (x.isoformat() for x in period_span(mo, "M"))
+        summary = [(f"当日 {d}",) + _period_counts(drecs, fd, d, d),
+                   (f"本周 {wk}",) + _period_counts(wrecs, fd, ws, we),
+                   (f"本月 {mo}",) + _period_counts(mrecs, fd, ms, me)]
+        cum = sum(1 for fday in fd.values() if fday <= d)
+        os.makedirs(rdir, exist_ok=True)
+        with open(os.path.join(rdir, f"{d}.md"), "w", encoding="utf-8") as f:
+            f.write(rv_render(d, drecs, fd, cum, partial=(d == today), summary=summary))
+        written += 1
+    # 周/月报：同款冻结纪律
+    freeze_before = today_d - timedelta(days=KEEP_DAYS)
+    for (kind, key), day_map in sorted(periods.items()):
+        start, end = period_span(key, kind)
+        sub = "weekly" if kind == "W" else "monthly"
+        out = os.path.join(rdir, sub, f"{key}.md")
+        if os.path.exists(out) and end < today_d and start < freeze_before:
+            continue
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(rv_render_period(kind, key, day_map, fd, today_d))
+        written += 1
+    return written
+
+
 def update_index(repo: str) -> None:
     """README 索引：扫 reports/ 全量重建（月报/周报/日报三段，新→旧）。"""
     rdir = os.path.join(repo, "reports")
@@ -301,8 +489,16 @@ def update_index(repo: str) -> None:
         e = entries(sub, pat)
         if e:
             body += f"\n## {title}\n\n" + "\n".join(e) + "\n"
+    # RetroVid 桌面端报表段——同构三档，目录在 reports/retrovid/ 下
+    rv = ""
+    for title, sub, pat in (("RetroVid 月报", "retrovid/monthly/", r"\d{4}-\d{2}\.md"),
+                            ("RetroVid 周报", "retrovid/weekly/", r"\d{4}-W\d{2}\.md"),
+                            ("RetroVid 日报", "retrovid/", r"\d{4}-\d{2}-\d{2}\.md")):
+        e = entries(sub, pat)
+        if e:
+            rv += f"\n## {title}\n\n" + "\n".join(e) + "\n"
     with open(os.path.join(repo, "README.md"), "w", encoding="utf-8") as f:
-        f.write(head + body)
+        f.write(head + body + rv)
 
 
 def publish(repo: str, day: str) -> None:
@@ -334,7 +530,15 @@ def main() -> int:
         for r in parse_reports(src):
             by_day.setdefault(cst_day(r["t"]) or mday, []).append(r)
     if not by_day:
-        print(f"{today}: no report data, skip")
+        print(f"{today}: no plugin report data, skip plugin section")
+    rv_n = 0
+    if not by_day:
+        # 插件无数据不阻塞 RetroVid 段——两数据源独立裁决（同一 cron 便车）
+        rv_n = write_retrovid_reports(repo, today)
+        if rv_n:
+            print(f"{today}: retrovid reports written: {rv_n}")
+            update_index(repo)
+            publish(repo, today)
         return 0
 
     db = sqlite3.connect(os.path.join(repo, "state.db"))
@@ -378,6 +582,9 @@ def main() -> int:
         os.makedirs(os.path.dirname(out), exist_ok=True)
         with open(out, "w", encoding="utf-8") as f:
             f.write(render_period(kind, key, day_map, fd_map, today_d))
+    rv_n = write_retrovid_reports(repo, today)
+    if rv_n:
+        print(f"{today}: retrovid reports written: {rv_n}")
     update_index(repo)
     publish(repo, today)
 
