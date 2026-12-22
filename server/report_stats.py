@@ -316,6 +316,8 @@ def load_retrovid(db_path: str) -> list[dict]:
         except (OSError, OverflowError, ValueError):
             continue
         verified = bool(sig_ok) and bool(iid)
+        # 未签名记录的 ip: key 仅留作噪声调试线索——一切用户计数口径
+        # （首装/独立用户/分布/汇总）都只消费 verified 记录，见 rv_render
         key = f"iid:{iid}" if verified else f"ip:{ip}"
         out.append({"key": key, "version": version or "?", "os": os_ or "?",
                     "arch": arch or "?", "lang": lang or "?", "verified": verified,
@@ -324,10 +326,12 @@ def load_retrovid(db_path: str) -> list[dict]:
 
 
 def rv_first_days(recs: list[dict]) -> dict[str, str]:
-    """key → 首见北京日——全量表精确算，无 state.db 依赖。"""
+    """key → 首见北京日——全量表精确算，无 state.db 依赖。
+    只统计验签记录——未签名噪声无 key 资格（否则 scanner 每个新 IP 都污染首装）。"""
     fd: dict[str, str] = {}
     for r in sorted(recs, key=lambda x: x["ts"]):
-        fd.setdefault(r["key"], r["day"])
+        if r["verified"]:
+            fd.setdefault(r["key"], r["day"])
     return fd
 
 
@@ -359,9 +363,13 @@ def _rv_dists(uniq: list[dict]) -> str:
 
 def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
               partial: bool, summary: list[tuple] | None) -> str:
-    keys = {r["key"] for r in recs}
-    verified_n = sum(1 for r in recs if r["verified"])
-    uniq = _uniq_rv(recs)
+    # 用户口径只算验签记录（桌面端全版本天生签名，未签名=scanner/探测噪声，
+    #  IP 回落计数会让每个换 IP 的 scanner 都冒充一个装机——插件管道遗留的
+    #  legacy 无签名客户端问题在桌面端不存在，无需回落）。噪声仍在上行命中数可见
+    signed = [r for r in recs if r["verified"]]
+    keys = {r["key"] for r in signed}
+    verified_n = len(signed)
+    uniq = _uniq_rv(signed)
     new_ev = sum(1 for k in keys if fd.get(k) == day)
     summary_md = ""
     if summary:
@@ -376,7 +384,7 @@ def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
     return f"""# {day} RetroVid 活跃日报{'（进行中）' if partial else ''}
 
 - 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立安装（iid 验签去重，无签名回落真实 IP）：**{len(keys)}**
+- 独立安装（验签 iid 去重，未签名噪声不计入）：**{len(keys)}**
 - 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
 - 截至当日累计装机：**{cum}**
 {summary_md}
@@ -396,23 +404,24 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
     ss, se = start.isoformat(), end.isoformat()
     days = sorted(d for d in day_map if ss <= d <= se)
     recs = [r for d in days for r in day_map[d]]
-    keys = {r["key"] for r in recs}
-    verified_n = sum(1 for r in recs if r["verified"])
-    uniq = _uniq_rv(recs)
+    signed = [r for r in recs if r["verified"]]
+    keys = {r["key"] for r in signed}
+    verified_n = len(signed)
+    uniq = _uniq_rv(signed)
     new_ev = sum(1 for k in keys if ss <= fd.get(k, "") <= se)
     cum = sum(1 for d in fd.values() if d <= se)
     partial = start <= today <= end
     elapsed = (min(end, today) - start).days + 1
     day_rows = "\n".join(
-        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d]})} | "
-        f"{sum(1 for k in {r['key'] for r in day_map[d]} if fd.get(k) == d)} |"
+        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d] if r['verified']})} | "
+        f"{sum(1 for k in {r['key'] for r in day_map[d] if r['verified']} if fd.get(k) == d)} |"
         for d in days)
     label = "周报" if kind == "W" else "月报"
     return f"""# {key} RetroVid 活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}
 
 - 有数据天数：{len(days)}/{elapsed}
 - 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立用户（iid 验签跨日去重，无签名回落真实 IP）：**{len(keys)}**
+- 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**
 - 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
 - 截至期末累计装机：**{cum}**
 
@@ -449,9 +458,11 @@ def write_retrovid_reports(repo: str, today: str) -> int:
         mrecs = [r for rr in periods[("M", mo)].values() for r in rr]
         ws, we = (x.isoformat() for x in period_span(wk, "W"))
         ms, me = (x.isoformat() for x in period_span(mo, "M"))
-        summary = [(f"当日 {d}",) + _period_counts(drecs, fd, d, d),
-                   (f"本周 {wk}",) + _period_counts(wrecs, fd, ws, we),
-                   (f"本月 {mo}",) + _period_counts(mrecs, fd, ms, me)]
+        # _period_counts 与插件管道共享（插件刻意保留 IP 回落——legacy 无签名
+        # 客户端真实存在）——retrovid 侧必须喂验签过滤后的记录，噪声不进汇总
+        summary = [(f"当日 {d}",) + _period_counts([r for r in drecs if r["verified"]], fd, d, d),
+                   (f"本周 {wk}",) + _period_counts([r for r in wrecs if r["verified"]], fd, ws, we),
+                   (f"本月 {mo}",) + _period_counts([r for r in mrecs if r["verified"]], fd, ms, me)]
         cum = sum(1 for fday in fd.values() if fday <= d)
         os.makedirs(rdir, exist_ok=True)
         with open(os.path.join(rdir, f"{d}.md"), "w", encoding="utf-8") as f:
