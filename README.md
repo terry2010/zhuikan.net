@@ -70,6 +70,8 @@ docker exec nginx nginx -t && docker exec nginx nginx -s reload
 report_stats.py 同日任意次运行安全：切片按轮转时刻命名不覆盖，报表按每条记录的
 北京日期归桶——盘中手动跑（或加 cron 时间点）会连 live 日志一起统计，刷新当天
 "（进行中）"报表；00:00 的例行跑同时定稿昨日报表。
+RetroVid 段数据源可用时，0 行的北京日也会生成 0 数据报表（近 32 天窗口内补齐），
+只有数据库/表不可用才整体跳过该段。
 
 ## 五、发新版本公告
 

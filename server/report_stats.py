@@ -293,20 +293,23 @@ def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 # os/arch/lang 而非 companions；首装直接由全量表精确算（db 管道无切片覆盖问题）
 
 
-def load_retrovid(db_path: str) -> list[dict]:
+def load_retrovid(db_path: str) -> list[dict] | None:
     """读 retrovid_checks 全量——桌面端日增量级小，全量直读。
-    北京日按 ts 重算（表内 day 列是 UTC 口径——报表全线统一北京时间）。"""
+    北京日按 ts 重算（表内 day 列是 UTC 口径——报表全线统一北京时间）。
+
+    返回 None = 数据源不可用（库文件缺失/读库失败/表不存在），调用方应安静
+    跳过 retrovid 段；返回 [] = 数据源正常但确实 0 行（仍要渲染 0 数据日报）。"""
     if not os.path.exists(db_path):
-        return []
+        return None
     try:
         con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     except sqlite3.Error:
-        return []
+        return None
     try:
         rows = con.execute(
             "SELECT ts,iid,version,os,arch,lang,ip,sig_ok FROM retrovid_checks").fetchall()
     except sqlite3.Error:
-        return []  # 表还不存在（api 未部署新版）——安静跳过不炸插件报表
+        return None  # 表还不存在（api 未部署新版）——安静跳过不炸插件报表
     finally:
         con.close()
     out = []
@@ -403,6 +406,7 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
     start, end = period_span(key, kind)
     ss, se = start.isoformat(), end.isoformat()
     days = sorted(d for d in day_map if ss <= d <= se)
+    data_days = [d for d in days if day_map[d]]  # 有记录的天（零数据日不计入）
     recs = [r for d in days for r in day_map[d]]
     signed = [r for r in recs if r["verified"]]
     keys = {r["key"] for r in signed}
@@ -419,7 +423,7 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
     label = "周报" if kind == "W" else "月报"
     return f"""# {key} RetroVid 活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}
 
-- 有数据天数：{len(days)}/{elapsed}
+- 有数据天数：{len(data_days)}/{elapsed}
 - 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
 - 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**
 - 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
@@ -435,15 +439,24 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 
 
 def write_retrovid_reports(repo: str, today: str) -> int:
-    """RetroVid 日/周/月报全链——数据源缺失/无数据均安静跳过（返回渲染文件数）。"""
+    """RetroVid 日/周/月报全链——数据源不可用安静跳过；数据源可用但某天
+    0 行也照常渲染（返回渲染文件数）。"""
     recs = load_retrovid(RETROVID_DB)
-    if not recs:
+    if recs is None:
         return 0
     fd = rv_first_days(recs)
     by_day: dict[str, list[dict]] = {}
     for r in recs:
         by_day.setdefault(r["day"], []).append(r)
     today_d = date.fromisoformat(today)
+    # 零数据日也出报：从首个有数据日（库为空则今天）到今天的近 32 天窗口，
+    # 补齐日历上每个缺失日（空记录列表）。这样当天 0 请求仍生成"进行中"日报，
+    # 次日 00:00 cron 也能把昨天的 0 数据日重写成定稿。
+    first_d = min((date.fromisoformat(d) for d in by_day), default=today_d)
+    d_cursor = max(first_d, today_d - timedelta(days=32))
+    while d_cursor <= today_d:
+        by_day.setdefault(d_cursor.isoformat(), [])
+        d_cursor += timedelta(days=1)
     rdir = os.path.join(repo, "reports", "retrovid")
     written = 0
     # 日报：只重渲近 32 天内的——更老的已冻结（数据不变渲染也不变）
