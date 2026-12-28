@@ -288,17 +288,19 @@ def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 {_dists_section(uniq)}"""
 
 
-# ——— RetroVid 桌面端报表（v1.0.1 接入——同一 cron 便车，零新增计划任务）———
+# ——— RetroVid 客户端报表（桌面端 v1.0.1 接入，Android 客户端同口径）———
 # 与插件段的差异：数据源是 zhuikan-api SQLite 而非 nginx jsonl；维度是
-# os/arch/lang 而非 companions；首装直接由全量表精确算（db 管道无切片覆盖问题）
+# os/arch/lang 而非 companions；首装直接由全量表精确算（db 管道无切片覆盖问题）。
+# 桌面端写 retrovid_checks，Android 写独立表 retrovid_android_checks（专用端点）；
+# 报表把两张表合并统计，另在日报/周报/月报里给出桌面端/Android 安装数拆分。
 
 
 def load_retrovid(db_path: str) -> list[dict] | None:
-    """读 retrovid_checks 全量——桌面端日增量级小，全量直读。
+    """读 retrovid_checks + retrovid_android_checks 全量（日增量级小，全量直读）。
     北京日按 ts 重算（表内 day 列是 UTC 口径——报表全线统一北京时间）。
 
-    返回 None = 数据源不可用（库文件缺失/读库失败/表不存在），调用方应安静
-    跳过 retrovid 段；返回 [] = 数据源正常但确实 0 行（仍要渲染 0 数据日报）。"""
+    返回 None = 数据源不可用（库文件缺失/读库失败/两表都不存在），调用方应
+    安静跳过 retrovid 段；返回 [] = 数据源正常但确实 0 行（仍要渲染 0 数据日报）。"""
     if not os.path.exists(db_path):
         return None
     try:
@@ -306,12 +308,19 @@ def load_retrovid(db_path: str) -> list[dict] | None:
     except sqlite3.Error:
         return None
     try:
-        rows = con.execute(
-            "SELECT ts,iid,version,os,arch,lang,ip,sig_ok FROM retrovid_checks").fetchall()
-    except sqlite3.Error:
-        return None  # 表还不存在（api 未部署新版）——安静跳过不炸插件报表
+        rows = []
+        found = False
+        for table in ("retrovid_checks", "retrovid_android_checks"):
+            try:
+                rows.extend(con.execute(
+                    f"SELECT ts,iid,version,os,arch,lang,ip,sig_ok FROM {table}").fetchall())
+                found = True
+            except sqlite3.Error:
+                continue  # 表还不存在（api 未部署新版）——继续另一张表
     finally:
         con.close()
+    if not found:
+        return None
     out = []
     for ts, iid, version, os_, arch, lang, ip, sig_ok in rows:
         try:
@@ -373,6 +382,8 @@ def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
     keys = {r["key"] for r in signed}
     verified_n = len(signed)
     uniq = _uniq_rv(signed)
+    desktop_keys = {r["key"] for r in signed if r["os"] != "android"}
+    android_keys = {r["key"] for r in signed if r["os"] == "android"}
     new_ev = sum(1 for k in keys if fd.get(k) == day)
     summary_md = ""
     if summary:
@@ -387,7 +398,7 @@ def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
     return f"""# {day} RetroVid 活跃日报{'（进行中）' if partial else ''}
 
 - 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立安装（验签 iid 去重，未签名噪声不计入）：**{len(keys)}**
+- 独立安装（验签 iid 去重，未签名噪声不计入）：**{len(keys)}**（桌面端 {len(desktop_keys)} · Android {len(android_keys)}）
 - 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
 - 截至当日累计装机：**{cum}**
 {summary_md}
@@ -412,6 +423,8 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
     keys = {r["key"] for r in signed}
     verified_n = len(signed)
     uniq = _uniq_rv(signed)
+    desktop_keys = {r["key"] for r in signed if r["os"] != "android"}
+    android_keys = {r["key"] for r in signed if r["os"] == "android"}
     new_ev = sum(1 for k in keys if ss <= fd.get(k, "") <= se)
     cum = sum(1 for d in fd.values() if d <= se)
     partial = start <= today <= end
@@ -425,7 +438,7 @@ def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 
 - 有数据天数：{len(data_days)}/{elapsed}
 - 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**
+- 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**（桌面端 {len(desktop_keys)} · Android {len(android_keys)}）
 - 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
 - 截至期末累计装机：**{cum}**
 
@@ -513,7 +526,7 @@ def update_index(repo: str) -> None:
         e = entries(sub, pat)
         if e:
             body += f"\n## {title}\n\n" + "\n".join(e) + "\n"
-    # RetroVid 桌面端报表段——同构三档，目录在 reports/retrovid/ 下
+    # RetroVid 客户端报表段（桌面端 + Android）——同构三档，目录在 reports/retrovid/ 下
     rv = ""
     for title, sub, pat in (("RetroVid 月报", "retrovid/monthly/", r"\d{4}-\d{2}\.md"),
                             ("RetroVid 周报", "retrovid/weekly/", r"\d{4}-W\d{2}\.md"),
