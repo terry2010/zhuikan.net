@@ -292,7 +292,8 @@ def render_period(kind: str, key: str, day_map: dict[str, list[dict]],
 # 与插件段的差异：数据源是 zhuikan-api SQLite 而非 nginx jsonl；维度是
 # os/arch/lang 而非 companions；首装直接由全量表精确算（db 管道无切片覆盖问题）。
 # 桌面端写 retrovid_checks，Android 写独立表 retrovid_android_checks（专用端点）；
-# 报表把两张表合并统计，另在日报/周报/月报里给出桌面端/Android 安装数拆分。
+# 日报/周报/月报均按平台分开统计：PC（桌面端）与 Android 各自独立的新装/回访/
+# 累计/按日分布/版本/平台/架构/语言统计，不再混算。
 
 
 def load_retrovid(db_path: str) -> list[dict] | None:
@@ -337,13 +338,21 @@ def load_retrovid(db_path: str) -> list[dict] | None:
     return out
 
 
-def rv_first_days(recs: list[dict]) -> dict[str, str]:
-    """key → 首见北京日——全量表精确算，无 state.db 依赖。
+_RV_PLATFORMS = (("desktop", "PC（桌面端）"), ("android", "Android"))
+
+
+def rv_platform(rec: dict) -> str:
+    """平台归属：Android 专用表 os=android；其余归桌面端（PC）。"""
+    return "android" if (rec.get("os") or "").lower() == "android" else "desktop"
+
+
+def rv_first_days(recs: list[dict]) -> dict[str, dict[str, str]]:
+    """平台 → (key → 首见北京日)——全量表精确算，平台内独立去重。
     只统计验签记录——未签名噪声无 key 资格（否则 scanner 每个新 IP 都污染首装）。"""
-    fd: dict[str, str] = {}
+    fd: dict[str, dict[str, str]] = {p: {} for p, _ in _RV_PLATFORMS}
     for r in sorted(recs, key=lambda x: x["ts"]):
         if r["verified"]:
-            fd.setdefault(r["key"], r["day"])
+            fd[rv_platform(r)].setdefault(r["key"], r["day"])
     return fd
 
 
@@ -359,50 +368,62 @@ def _rv_dists(uniq: list[dict]) -> str:
         rows = "\n".join(f"| {_cell(k)} | {n} |" for k, n in counter.most_common())
         return f"| {c1} | 人数 |\n|---|---|\n{rows}\n"
 
-    return f"""## 版本分布（独立用户数）
+    return f"""### 版本分布（独立用户数）
 
 {t1(pv, "version")}
-## 平台分布（独立用户数）
+### 平台分布（独立用户数）
 
 {t1(po, "os")}
-## 架构分布（独立用户数）
+### 架构分布（独立用户数）
 
 {t1(pa, "arch")}
-## 语言分布（独立用户数）
+### 语言分布（独立用户数）
 
 {t1(pl, "lang")}"""
 
 
-def rv_render(day: str, recs: list[dict], fd: dict[str, str], cum: int,
-              partial: bool, summary: list[tuple] | None) -> str:
+def rv_render(day: str, recs: list[dict], fd: dict[str, dict[str, str]],
+              partial: bool, summaries: dict[str, list[tuple]] | None) -> str:
     # 用户口径只算验签记录（桌面端全版本天生签名，未签名=scanner/探测噪声，
     #  IP 回落计数会让每个换 IP 的 scanner 都冒充一个装机——插件管道遗留的
     #  legacy 无签名客户端问题在桌面端不存在，无需回落）。噪声仍在上行命中数可见
-    signed = [r for r in recs if r["verified"]]
-    keys = {r["key"] for r in signed}
-    verified_n = len(signed)
-    uniq = _uniq_rv(signed)
-    desktop_keys = {r["key"] for r in signed if r["os"] != "android"}
-    android_keys = {r["key"] for r in signed if r["os"] == "android"}
-    new_ev = sum(1 for k in keys if fd.get(k) == day)
-    summary_md = ""
-    if summary:
-        rows = "\n".join(f"| {label} | {n} | {o} | {t} |" for label, n, o, t in summary)
-        summary_md = f"""
-## 汇总
+    verified_n = sum(1 for r in recs if r["verified"])
+    parts = [
+        f"# {day} RetroVid 活跃日报{'（进行中）' if partial else ''}",
+        "",
+        f"- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）",
+    ]
+    for platform, label in _RV_PLATFORMS:
+        precs = [r for r in recs if rv_platform(r) == platform]
+        signed = [r for r in precs if r["verified"]]
+        keys = {r["key"] for r in signed}
+        uniq = _uniq_rv(signed)
+        fdp = fd.get(platform, {})
+        new_ev = sum(1 for k in keys if fdp.get(k) == day)
+        cum = sum(1 for fday in fdp.values() if fday <= day)
+        summary = summaries.get(platform) if summaries else None
+        summary_md = ""
+        if summary:
+            rows = "\n".join(f"| {row_label} | {n} | {o} | {t} |" for row_label, n, o, t in summary)
+            summary_md = f"""
+### 汇总
 
 | 周期 | 新装 | 老用户 | 总活跃 |
 |---|---|---|---|
 {rows}
 """
-    return f"""# {day} RetroVid 活跃日报{'（进行中）' if partial else ''}
-
-- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立安装（验签 iid 去重，未签名噪声不计入）：**{len(keys)}**（桌面端 {len(desktop_keys)} · Android {len(android_keys)}）
-- 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}
-- 截至当日累计装机：**{cum}**
-{summary_md}
-{_rv_dists(uniq)}"""
+        parts.extend([
+            "",
+            f"## {label}",
+            "",
+            f"- 检查请求数：{len(precs)}（验签通过 {len(signed)} · 无/无效签名 {len(precs) - len(signed)}）",
+            f"- 独立安装（验签 iid 去重，未签名噪声不计入）：**{len(keys)}**",
+            f"- 第一天使用（新装）：**{new_ev}** · 回访：{len(keys) - new_ev}",
+            f"- 截至当日累计装机：**{cum}**",
+            summary_md,
+            _rv_dists(uniq),
+        ])
+    return "\n".join(parts)
 
 
 def _uniq_rv(recs: list[dict]) -> list[dict]:
@@ -413,42 +434,58 @@ def _uniq_rv(recs: list[dict]) -> list[dict]:
 
 
 def rv_render_period(kind: str, key: str, day_map: dict[str, list[dict]],
-                     fd: dict[str, str], today: date) -> str:
+                     fd: dict[str, dict[str, str]], today: date) -> str:
     start, end = period_span(key, kind)
     ss, se = start.isoformat(), end.isoformat()
     days = sorted(d for d in day_map if ss <= d <= se)
     data_days = [d for d in days if day_map[d]]  # 有记录的天（零数据日不计入）
     recs = [r for d in days for r in day_map[d]]
-    signed = [r for r in recs if r["verified"]]
-    keys = {r["key"] for r in signed}
-    verified_n = len(signed)
-    uniq = _uniq_rv(signed)
-    desktop_keys = {r["key"] for r in signed if r["os"] != "android"}
-    android_keys = {r["key"] for r in signed if r["os"] == "android"}
-    new_ev = sum(1 for k in keys if ss <= fd.get(k, "") <= se)
-    cum = sum(1 for d in fd.values() if d <= se)
+    verified_n = sum(1 for r in recs if r["verified"])
     partial = start <= today <= end
     elapsed = (min(end, today) - start).days + 1
-    day_rows = "\n".join(
-        f"| {d} | {len(day_map[d])} | {len({r['key'] for r in day_map[d] if r['verified']})} | "
-        f"{sum(1 for k in {r['key'] for r in day_map[d] if r['verified']} if fd.get(k) == d)} |"
-        for d in days)
     label = "周报" if kind == "W" else "月报"
-    return f"""# {key} RetroVid 活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}
-
-- 有数据天数：{len(data_days)}/{elapsed}
-- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）
-- 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**（桌面端 {len(desktop_keys)} · Android {len(android_keys)}）
-- 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}
-- 截至期末累计装机：**{cum}**
-
-## 按日分布
-
-| 日期 | 检查数 | 独立用户 | 新装 |
-|---|---|---|---|
-{day_rows}
-
-{_rv_dists(uniq)}"""
+    parts = [
+        f"# {key} RetroVid 活跃{label}（{start} ~ {end} 北京时间）{'（进行中）' if partial else ''}",
+        "",
+        f"- 有数据天数：{len(data_days)}/{elapsed}",
+        f"- 检查请求数：{len(recs)}（验签通过 {verified_n} · 无/无效签名 {len(recs) - verified_n}）",
+    ]
+    for platform, plabel in _RV_PLATFORMS:
+        pday_map = {
+            d: [r for r in day_map[d] if rv_platform(r) == platform]
+            for d in days
+        }
+        precs = [r for d in days for r in pday_map[d]]
+        signed = [r for r in precs if r["verified"]]
+        keys = {r["key"] for r in signed}
+        uniq = _uniq_rv(signed)
+        fdp = fd.get(platform, {})
+        new_ev = sum(1 for k in keys if ss <= fdp.get(k, "") <= se)
+        cum = sum(1 for d in fdp.values() if d <= se)
+        pdata_days = [d for d in days if pday_map[d]]
+        day_rows = "\n".join(
+            f"| {d} | {len(pday_map[d])} | {len({r['key'] for r in pday_map[d] if r['verified']})} | "
+            f"{sum(1 for k in {r['key'] for r in pday_map[d] if r['verified']} if fdp.get(k) == d)} |"
+            for d in days)
+        parts.extend([
+            "",
+            f"## {plabel}",
+            "",
+            f"- 有数据天数：{len(pdata_days)}/{elapsed}",
+            f"- 检查请求数：{len(precs)}（验签通过 {len(signed)} · 无/无效签名 {len(precs) - len(signed)}）",
+            f"- 独立用户（验签 iid 跨日去重，未签名噪声不计入）：**{len(keys)}**",
+            f"- 新装（期内首见）：**{new_ev}** · 回访：{len(keys) - new_ev}",
+            f"- 截至期末累计装机：**{cum}**",
+            "",
+            "### 按日分布",
+            "",
+            "| 日期 | 检查数 | 独立用户 | 新装 |",
+            "|---|---|---|---|",
+            day_rows,
+            "",
+            _rv_dists(uniq),
+        ])
+    return "\n".join(parts)
 
 
 def write_retrovid_reports(repo: str, today: str) -> int:
@@ -485,14 +522,22 @@ def write_retrovid_reports(repo: str, today: str) -> int:
         ws, we = (x.isoformat() for x in period_span(wk, "W"))
         ms, me = (x.isoformat() for x in period_span(mo, "M"))
         # _period_counts 与插件管道共享（插件刻意保留 IP 回落——legacy 无签名
-        # 客户端真实存在）——retrovid 侧必须喂验签过滤后的记录，噪声不进汇总
-        summary = [(f"当日 {d}",) + _period_counts([r for r in drecs if r["verified"]], fd, d, d),
-                   (f"本周 {wk}",) + _period_counts([r for r in wrecs if r["verified"]], fd, ws, we),
-                   (f"本月 {mo}",) + _period_counts([r for r in mrecs if r["verified"]], fd, ms, me)]
-        cum = sum(1 for fday in fd.values() if fday <= d)
+        # 客户端真实存在）——retrovid 侧必须喂验签过滤后的记录，噪声不进汇总；
+        # 每个平台各自独立计算新装/老用户/活跃，不跨平台去重。
+        summaries: dict[str, list[tuple]] = {}
+        for platform, _ in _RV_PLATFORMS:
+            d_p = [r for r in drecs if rv_platform(r) == platform]
+            w_p = [r for r in wrecs if rv_platform(r) == platform]
+            m_p = [r for r in mrecs if rv_platform(r) == platform]
+            fdp = fd.get(platform, {})
+            summaries[platform] = [
+                (f"当日 {d}",) + _period_counts([r for r in d_p if r["verified"]], fdp, d, d),
+                (f"本周 {wk}",) + _period_counts([r for r in w_p if r["verified"]], fdp, ws, we),
+                (f"本月 {mo}",) + _period_counts([r for r in m_p if r["verified"]], fdp, ms, me),
+            ]
         os.makedirs(rdir, exist_ok=True)
         with open(os.path.join(rdir, f"{d}.md"), "w", encoding="utf-8") as f:
-            f.write(rv_render(d, drecs, fd, cum, partial=(d == today), summary=summary))
+            f.write(rv_render(d, drecs, fd, partial=(d == today), summaries=summaries))
         written += 1
     # 周/月报：同款冻结纪律
     freeze_before = today_d - timedelta(days=KEEP_DAYS)
