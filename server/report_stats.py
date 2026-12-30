@@ -589,6 +589,9 @@ def publish(repo: str, day: str) -> None:
     if not os.path.exists(gi):
         with open(gi, "w", encoding="utf-8") as f:
             f.write("state.db*\n*.tmp\n")  # * 覆盖 sqlite 崩溃残留的 -journal/-wal/-shm
+    # 远端可能收到外部提交（如 zhuikan-stats 的 stats-refresh.yml workflow）——
+    # 先 rebase 同步再提交推送，避免 VPS checkout 落后导致 non-fast-forward。
+    run("git", "-C", repo, "pull", "--rebase", "--autostash", "-q")
     run("git", "-C", repo, "add", "-A")
     if not run("git", "-C", repo, "status", "--porcelain"):
         print(f"{day}: no changes, skip push")

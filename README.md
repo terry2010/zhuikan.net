@@ -76,7 +76,7 @@ report_stats.py 同日任意次运行安全：切片按轮转时刻命名不覆�
 （`Authorization: Bearer $ZK_DATA_UPLOAD_TOKEN`，频控 1/min）写
 `/data1/service/zhuikan-api/.stats_requested` 旗标，zhuikan-api 的 root cron
 `deploy_check.sh` 下一分钟消费并执行本脚本。管理后台顶栏「📊 刷新统计」按钮走
-GitHub CI（trending-rank-radar `stats-refresh.yml`）回调同一端点。
+zhuikan-stats 仓的 GitHub CI（`.github/workflows/stats-refresh.yml`）回调同一端点。
 RetroVid 段数据源可用时，0 行的北京日也会生成 0 数据报表（近 32 天窗口内补齐），
 只有数据库/表都不可用才整体跳过该段；报表合并桌面端 `retrovid_checks` 与 Android
 专用表 `retrovid_android_checks`，并在日/周/月报中拆分桌面端与 Android 独立安装数。
