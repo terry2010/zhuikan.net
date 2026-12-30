@@ -69,7 +69,14 @@ docker exec nginx nginx -t && docker exec nginx nginx -s reload
 
 report_stats.py 同日任意次运行安全：切片按轮转时刻命名不覆盖，报表按每条记录的
 北京日期归桶——盘中手动跑（或加 cron 时间点）会连 live 日志一起统计，刷新当天
-"（进行中）"报表；00:00 的例行跑同时定稿昨日报表。
+"（进行中）"报表；00:00 的例行跑同时定稿昨日报表。手动/并发触发有文件锁
+（`/tmp/zhuikan-stats.lock`）——已有实例在跑时后来者直接跳过，不会并发轮转/推送。
+
+**手动刷新统计**：调 zhuikan-api 的 `POST https://api-site.zhuikan.com/stats-refresh`
+（`Authorization: Bearer $ZK_DATA_UPLOAD_TOKEN`，频控 1/min）写
+`/data1/service/zhuikan-api/.stats_requested` 旗标，zhuikan-api 的 root cron
+`deploy_check.sh` 下一分钟消费并执行本脚本。管理后台顶栏「📊 刷新统计」按钮走
+GitHub CI（trending-rank-radar `stats-refresh.yml`）回调同一端点。
 RetroVid 段数据源可用时，0 行的北京日也会生成 0 数据报表（近 32 天窗口内补齐），
 只有数据库/表都不可用才整体跳过该段；报表合并桌面端 `retrovid_checks` 与 Android
 专用表 `retrovid_android_checks`，并在日/周/月报中拆分桌面端与 Android 独立安装数。

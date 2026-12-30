@@ -19,6 +19,7 @@ cron（VPS，root）:
 
 幂等：内容无变化时 git 无 diff 不 commit；同日任意次运行安全。
 """
+import fcntl
 import hashlib
 import hmac
 import json
@@ -598,7 +599,7 @@ def publish(repo: str, day: str) -> None:
     print(f"{day}: report pushed")
 
 
-def main() -> int:
+def _run() -> int:
     today = datetime.now(CST).date().isoformat()
     repo = os.environ.get("STATS_REPO", STATS_REPO)
     if not os.path.isdir(os.path.join(repo, ".git")):
@@ -677,6 +678,18 @@ def main() -> int:
         if name.startswith("news-update.jsonl.") and os.path.getmtime(p) < cutoff:
             os.remove(p)
     return 0
+
+
+def main() -> int:
+    """串行化入口：每日 cron 与 POST /stats-refresh 手动刷新可能撞车，
+    并发轮转日志/写报表/git push 会互相破坏——非阻塞锁让后来者安静跳过。"""
+    with open("/tmp/zhuikan-stats.lock", "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print("another report_stats run is in progress, skip", file=sys.stderr)
+            return 0
+        return _run()
 
 
 if __name__ == "__main__":
